@@ -3,6 +3,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { boardKey, readBoard } from "../src/board-store.mjs";
 
+const KEEPALIVE_INTERVAL_MS = 240_000;
 const terminalStatuses = new Set(["completed", "failed", "aborted"]);
 const transientErrors = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES"]);
 
@@ -29,11 +30,16 @@ function readOptions() {
       mode: { type: "string", default: "all" },
       "board-session": { type: "string" },
       "board-since": { type: "string" },
+      "keepalive-until": { type: "string" },
       timeout: { type: "string", default: "900" },
     },
   });
   const { "data-dir": dataDir, job, jobs, whip, mode, timeout, "board-session": sessionId } = values;
   const timeoutMs = Number(timeout) * 1000;
+  const keepaliveUntil = values["keepalive-until"] === undefined ? undefined : parseCounter(values["keepalive-until"]);
+  if (keepaliveUntil !== undefined && (!keepaliveUntil || !Number.isSafeInteger(keepaliveUntil * 1000))) {
+    throw new Error("Expected --keepalive-until <epochSec> to be a positive integer.");
+  }
   if (!dataDir?.trim() || (job === undefined) === (jobs === undefined) ||
       (jobs !== undefined && whip !== undefined) || !["any", "all"].includes(mode) ||
       (sessionId === undefined && values["board-since"] !== undefined) ||
@@ -53,7 +59,15 @@ function readOptions() {
     sinceSeq: parseCounter(values["board-since"] ?? "0"),
     name: `board.${boardKey(sessionId)}.json`,
   };
-  return { dataDir, specs, single: job !== undefined, mode, board, timeoutMs };
+  return { dataDir, specs, single: job !== undefined, mode, board, timeoutMs, keepaliveUntil };
+}
+
+function isKeepAliveEnabled(dataDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dataDir, "settings.json"), "utf8"))?.cacheKeepAlive === true;
+  } catch {
+    return false;
+  }
 }
 
 function readSignal(dir, name) {
@@ -74,7 +88,7 @@ function readBoardAlert(dataDir, dir, board) {
   if (message) return { trigger: "board_alert", sessionId: board.sessionId, seq: message.seq, lastMessage: message };
 }
 
-async function waitForSignal({ dataDir, specs, single, mode, board, timeoutMs }) {
+async function waitForSignal({ dataDir, specs, single, mode, board, timeoutMs, keepaliveUntil }) {
   const dir = path.join(dataDir, "signals");
   const names = new Set(specs.map(({ name }) => name));
   if (board) names.add(board.name);
@@ -104,19 +118,35 @@ async function waitForSignal({ dataDir, specs, single, mode, board, timeoutMs })
     let watcher;
     let fallback;
     let timeout;
+    let keepalive;
 
     function finish(signal, error) {
       watcher?.close();
       clearInterval(fallback);
       clearTimeout(timeout);
+      clearTimeout(keepalive);
       if (error) reject(error);
       else resolve(signal);
     }
 
-    function check(deadline = false) {
+    function scheduleKeepAlive() {
+      if (keepaliveUntil === undefined) return;
+      if (keepaliveUntil * 1000 - Date.now() >= KEEPALIVE_INTERVAL_MS) {
+        keepalive = setTimeout(check, KEEPALIVE_INTERVAL_MS, "keepalive");
+      }
+    }
+
+    function check(reason) {
       try {
         const signal = readResult();
-        if (signal || deadline) finish(signal);
+        if (signal || reason === "timeout") finish(signal);
+        else if (reason === "keepalive") {
+          if (isKeepAliveEnabled(dataDir) && Date.now() <= keepaliveUntil * 1000 + 15_000) {
+            finish({ keepalive: 1 });
+          } else {
+            scheduleKeepAlive();
+          }
+        }
       } catch (error) {
         finish(undefined, error);
       }
@@ -131,7 +161,8 @@ async function waitForSignal({ dataDir, specs, single, mode, board, timeoutMs })
       // The periodic read also works when the filesystem cannot be watched.
     }
     fallback = setInterval(check, 5000);
-    timeout = setTimeout(() => check(true), timeoutMs);
+    timeout = setTimeout(check, timeoutMs, "timeout");
+    scheduleKeepAlive();
     check();
   });
 }

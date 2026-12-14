@@ -36,7 +36,7 @@ pane.
 - `codex_trace(job_id, ...)` reads timestamped execution events on demand. When you need to verify what Codex executed, pass `types: ["cmd", "patch", "tool", "search", "error"]` to inspect commands, exit codes, touched file paths, tool calls, and errors. Pass the returned `next_offset` as `offset` to read the next page. The default `limit` is 30 and the maximum is 100.
 - `codex_abort`: Sends a native `turn/interrupt` signal to stop a running job.
 - `codex_worktree_cleanup(job_id, session_id, force?)` removes a terminal job's detached worktree. Use `force` only when the user has authorized discarding any remaining changes.
-- `board_pin(session_id, key, title, content)` publishes a shared contract. `board_read(session_id, since_seq?, limit?)` reads it and the message feed. `board_post(session_id, body, type?, to?, from?)` posts a message. `board_clear(session_id)` removes that conversation's pins and messages. Every board call requires the current Conversation ID.
+- `board_pin(session_id, key, title, content)` publishes a shared contract. `board_read(session_id, since_seq?, limit?)` reads it and the message feed. `board_post(session_id, body, type?, to?, from?)` posts a message. `board_clear(session_id, target?, pin_keys?, message_seqs?, before_seq?)` clears all pins and messages (default), clears one section (`target: "pins" | "messages"`), or selectively unpins contracts (`pin_keys`) and deletes messages (`message_seqs` or `before_seq` while keeping `seq` monotonic). Every board call requires the current Conversation ID.
 
 ## Overseer Dragon-Speak (Optional L0–L3)
 
@@ -59,6 +59,8 @@ pane.
    ```
 
    Reuse the waiter path and data directory from the dispatch response. Append `--board-session <conversation-id> --board-since <seq>` to wake for a newer message to `overseer`, a question, or a blocker. On `trigger: "board_alert"`, read the board, handle the alert, and advance the cursor past the last message handled. When paging an incremental read, advance from the last returned message's `seq`.
+
+   Copy `--keepalive-until` from the dispatch response when present. On exit 0 with `{"keepalive":1}`, immediately rerun the same `wait-job.mjs` command with the latest `--board-since` and original `--keepalive-until`. Send no user-facing text and do not call `codex_status`.
 5. A board post is asynchronous. To wake an idle `@agent` worker, use `codex_whip` with its `job_id` and the same `session_id`. Tell it which message or pin to read. Cap automated handoffs at two hops by default and three at most. At the cap, handle the work directly or report the blocker.
 6. Inspect each worktree's changes, integrate them into the original repository, and verify the combined result. Run `codex_worktree_cleanup` after merging. Git refuses to remove a dirty worktree by default.
 
@@ -67,7 +69,8 @@ pane.
 1. If `codex_dispatch` or `codex_whip` returns `status: running`, copy the complete `node .../scripts/wait-job.mjs --data-dir ... --job ... --whip ...` command from the reply. The whip number selects the current turn's completion signal.
 2. Run the command in the background with Antigravity's `run_command`, using `WaitMsBeforeAsync=500` and `NotificationTimeoutSeconds=600`.
 3. Stop calling tools and wait for Antigravity's reactive completion notification.
-4. After the waiter reports a terminal status, call `codex_status(job_id, session_id)` once to read the final result. If the waiter exits with code 2, check the job once and start a new waiter if it is still running.
+4. On exit 0 with `{"keepalive":1}`, send no user-facing text and do not call `codex_status`. Immediately rerun the exact same `wait-job.mjs` command as in step 2.
+5. After the waiter reports a terminal status, call `codex_status(job_id, session_id)` once to read the final result. If the waiter exits with code 2, check the job once and start a new waiter if it is still running.
 
 ## Choose the Right Track
 

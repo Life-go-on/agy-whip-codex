@@ -17,6 +17,7 @@ interface Settings {
   maxWaitSeconds: number;
   dragonSpeakLevel: DragonSpeakLevel;
   renderMarkdown: boolean;
+  cacheKeepAlive: boolean;
   revision?: number;
 }
 
@@ -180,7 +181,7 @@ interface Snapshot {
 }
 
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
-const ALL_EFFORTS = ["none", "persistent", "minimal", ...DEFAULT_EFFORTS];
+const ALL_EFFORTS = ["none", "minimal", ...DEFAULT_EFFORTS, "persistent"];
 const FALLBACK_SERVICE_TIERS: ModelServiceTier[] = [
   { id: "priority", name: "Fast", description: "2x speed, increased usage" },
   { id: "ultrafast", name: "Ultrafast", description: "The fastest available responses for latency-sensitive work." },
@@ -253,6 +254,9 @@ let confirmedSettingsRevision = -1;
 let confirmedMarkdownRevision = -1;
 let confirmedMarkdown = true;
 let markdownMutationInFlight: boolean | null = null;
+let confirmedKeepAliveRevision = -1;
+let confirmedKeepAlive = false;
+let keepAliveMutationInFlight: boolean | null = null;
 let dragonMutationInFlight: DragonSpeakLevel | null = null;
 let attachedPillLevel: DragonSpeakLevel | null = null;
 let viewSeq = 0;
@@ -271,7 +275,8 @@ const whipDraftByJob = new Map<string, string>();
 const buttonMarkup = new WeakMap<HTMLElement, string>();
 
 let configServiceTier: string | null = null;
-let modelPresets: ModelPreset[] = [
+const DEFAULT_MODELS: ModelPreset[] = [
+  { id: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", efforts: [...DEFAULT_EFFORTS, "persistent"], serviceTiers: FALLBACK_SERVICE_TIERS },
   { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: DEFAULT_EFFORTS, serviceTiers: FALLBACK_SERVICE_TIERS },
   { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: DEFAULT_EFFORTS, serviceTiers: FALLBACK_SERVICE_TIERS },
   { id: "gpt-6.1-sol", displayName: "GPT-6.1-Sol", efforts: DEFAULT_EFFORTS, serviceTiers: FALLBACK_SERVICE_TIERS },
@@ -282,6 +287,8 @@ let modelPresets: ModelPreset[] = [
     serviceTiers: [{ id: "priority", name: "Fast", description: "1.5x speed, increased usage" }],
   },
 ];
+
+let modelPresets = DEFAULT_MODELS;
 
 const el = {
   engineDot: document.getElementById("engine-dot")!,
@@ -363,8 +370,10 @@ let draftSettings: Settings = {
   maxWaitSeconds: 25,
   dragonSpeakLevel: "L0",
   renderMarkdown: true,
+  cacheKeepAlive: false,
 };
 const dragonButtons = el.dragonSeg.querySelectorAll<HTMLButtonElement>("button");
+const keepAliveButtons = document.querySelectorAll<HTMLButtonElement>("button[data-keep-alive]");
 const markdownButtons = document.querySelectorAll<HTMLButtonElement>("button[data-markdown]");
 
 function isSettingsDirty(): boolean {
@@ -658,6 +667,24 @@ function syncDragonSpeakUi() {
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
     button.setAttribute("aria-disabled", String(dragonMutationInFlight !== null));
+  }
+}
+
+function applyKeepAliveSettings(settings: Settings) {
+  const revision = settings.revision ?? 0;
+  if (revision >= confirmedKeepAliveRevision) {
+    confirmedKeepAliveRevision = revision;
+    confirmedKeepAlive = settings.cacheKeepAlive === true;
+  }
+}
+
+function syncKeepAliveUi() {
+  const enabled = keepAliveMutationInFlight ?? confirmedKeepAlive;
+  for (const button of keepAliveButtons) {
+    const active = (button.dataset.keepAlive === "true") === enabled;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+    button.setAttribute("aria-disabled", String(keepAliveMutationInFlight !== null));
   }
 }
 
@@ -957,6 +984,8 @@ function renderSnapshot(snap: Snapshot) {
   renderUpdate(snap);
   applyMarkdownSettings(snap.settings);
   syncMarkdownUi();
+  applyKeepAliveSettings(snap.settings);
+  syncKeepAliveUi();
   sessionDirectory = snap.sessions;
   renderSessionPicker();
   renderBoard(snap);
@@ -1695,6 +1724,33 @@ el.btnSaveSettings.addEventListener("click", async () => {
   }
 });
 
+for (const button of keepAliveButtons) {
+  button.addEventListener("click", async () => {
+    const enabled = button.dataset.keepAlive === "true";
+    if (keepAliveMutationInFlight !== null || enabled === confirmedKeepAlive) return;
+
+    keepAliveMutationInFlight = enabled;
+    syncKeepAliveUi();
+    try {
+      const result = (await app.callServerTool({
+        name: "app_update_settings",
+        arguments: { scope: "session", cache_keep_alive: enabled },
+      })) as SnapshotResult;
+      const settings = result.structuredContent?.settings;
+      if (result.isError || typeof settings?.cacheKeepAlive !== "boolean") {
+        showToast(el.markdownStatus, result.content?.[0]?.text || "保存保活设置失败", true);
+      } else {
+        applyKeepAliveSettings(settings);
+      }
+    } catch (error) {
+      showToast(el.markdownStatus, String(error), true);
+    } finally {
+      keepAliveMutationInFlight = null;
+      syncKeepAliveUi();
+    }
+  });
+}
+
 for (const button of markdownButtons) {
   button.addEventListener("click", async () => {
     const markdown = button.dataset.markdown === "true";
@@ -2014,6 +2070,8 @@ app.ontoolresult = (result) => {
   syncDragonSpeakUi();
   applyMarkdownSettings(sc.settings);
   refreshMarkdownDisplay();
+  applyKeepAliveSettings(sc.settings);
+  syncKeepAliveUi();
   // Fetch job and board details for the current view.
   if (initialized && (!pendingMutations || bindsSession)) void fetchSnapshot(false);
 };
@@ -2035,6 +2093,7 @@ async function init() {
   updateScopeUi();
   syncSettingsUi();
   syncMarkdownUi();
+  syncKeepAliveUi();
   updateClearHistoryButton();
   initialized = true;
   el.quotaStrip.disabled = false;

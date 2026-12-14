@@ -22,6 +22,12 @@ export const boardPinFields = {
   title: z.string().trim().min(1).max(160),
   content: z.string().trim().min(1).max(4_000),
 };
+export const boardClearFields = {
+  target: z.enum(["all", "pins", "messages"]).optional(),
+  pin_keys: z.array(z.string().trim().min(1).max(80)).min(1).max(MAX_PINS).optional(),
+  message_seqs: z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).min(1).max(MAX_MESSAGES).optional(),
+  before_seq: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+};
 
 export function boardKey(sessionId) {
   if (typeof sessionId !== "string" || !sessionId.trim()) throw new Error("session_id is required");
@@ -250,9 +256,69 @@ export function removeBoardPin(dataDir, sessionId, key) {
   });
 }
 
-export function clearBoard(dataDir, sessionId) {
-  updateBoard(dataDir, sessionId, (board) => {
-    board.pins = [];
-    board.messages = [];
-  }, () => fs.rmSync(signalFile(dataDir, sessionId), { force: true }));
+export function clearBoard(dataDir, sessionId, options = {}) {
+  const { target, pin_keys: pinKeys, message_seqs: messageSeqs, before_seq: beforeSeq } =
+    z.object(boardClearFields).strict().parse(options ?? {});
+  const hasPinFilter = Boolean(pinKeys?.length);
+  const hasMessageFilter = Boolean(messageSeqs?.length) || beforeSeq !== undefined;
+  const hasFilter = hasPinFilter || hasMessageFilter;
+  if (target === "all" && hasFilter) {
+    throw new Error("Omit target when using selective pin_keys, message_seqs, or before_seq.");
+  }
+  if (target === "pins" && hasMessageFilter) {
+    throw new Error("Cannot combine target='pins' with message_seqs or before_seq.");
+  }
+  if (target === "messages" && hasPinFilter) {
+    throw new Error("Cannot combine target='messages' with pin_keys.");
+  }
+
+  const clearAllPins = target === "all" || (!hasFilter && !target) || (target === "pins" && !hasPinFilter);
+  const clearAllMessages = target === "all" || (!hasFilter && !target) || (target === "messages" && !hasMessageFilter);
+  const pinKeySet = hasPinFilter ? new Set(pinKeys) : null;
+  const msgSeqSet = messageSeqs?.length ? new Set(messageSeqs) : null;
+
+  let signalAction = null;
+  const result = updateBoard(dataDir, sessionId, (board) => {
+    const prevPins = board.pins.length;
+    const prevMessages = board.messages.length;
+    if (clearAllPins) {
+      board.pins = [];
+    } else if (pinKeySet) {
+      board.pins = board.pins.filter((pin) => !pinKeySet.has(pin.key));
+    }
+    if (clearAllMessages) {
+      board.messages = [];
+    } else if (hasMessageFilter) {
+      board.messages = board.messages.filter(
+        (msg) => !(msgSeqSet?.has(msg.seq) || (beforeSeq !== undefined && msg.seq <= beforeSeq))
+      );
+    }
+    const removedPins = prevPins - board.pins.length;
+    const removedMessages = prevMessages - board.messages.length;
+    if (clearAllMessages || (removedMessages > 0 && board.messages.length === 0)) {
+      signalAction = { type: "remove" };
+    } else if (removedMessages > 0) {
+      signalAction = {
+        type: "sync",
+        seq: board.seq,
+        lastMessage: board.messages.at(-1),
+      };
+    }
+    return {
+      removedPins,
+      removedMessages,
+      remainingPins: board.pins.length,
+      remainingMessages: board.messages.length,
+    };
+  }, () => {
+    const file = signalFile(dataDir, sessionId);
+    if (!signalAction) return;
+    if (signalAction.type === "remove") {
+      fs.rmSync(file, { force: true });
+      return;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeJson(file, { sessionId, seq: signalAction.seq, lastMessage: signalAction.lastMessage });
+  });
+  return result;
 }

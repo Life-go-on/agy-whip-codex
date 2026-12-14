@@ -31,6 +31,7 @@ const DEFAULT_SETTINGS = {
   maxWaitSeconds: 25,
   dragonSpeakLevel: DEFAULT_DRAGON_SPEAK_LEVEL,
   renderMarkdown: true,
+  cacheKeepAlive: false,
   dismissedUpdateVersion: "",
   revision: 0,
 };
@@ -41,6 +42,12 @@ const DEFAULT_SPEED_TIERS = [
 ];
 
 const DEFAULT_MODEL_PRESETS = [
+  {
+    id: "gpt-6.3-astra",
+    displayName: "GPT-6.3-Astra",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    serviceTiers: DEFAULT_SPEED_TIERS,
+  },
   {
     id: "gpt-6.2-sol",
     displayName: "GPT-6.2-Sol",
@@ -115,6 +122,12 @@ function isSameServiceTier(a, b) {
   const normB = normalizeServiceTier(b);
   if (!normA || !normB) return normA === normB;
   return canonicalServiceTierAlias(normA) === canonicalServiceTierAlias(normB);
+}
+
+function resolveModelReasoningEffort(effort, modelPreset) {
+  const supported = modelPreset?.efforts;
+  if (!supported?.length || supported.includes(effort)) return effort;
+  return supported.includes("high") ? "high" : supported[0];
 }
 
 function resolveModelServiceTier(value, modelPreset) {
@@ -224,6 +237,7 @@ function sanitizeSettings(raw) {
     maxWaitSeconds: maxWait,
     dragonSpeakLevel: normalizeDragonSpeakLevel(obj.dragonSpeakLevel),
     renderMarkdown: typeof obj.renderMarkdown === "boolean" ? obj.renderMarkdown : DEFAULT_SETTINGS.renderMarkdown,
+    cacheKeepAlive: typeof obj.cacheKeepAlive === "boolean" ? obj.cacheKeepAlive : DEFAULT_SETTINGS.cacheKeepAlive,
     dismissedUpdateVersion: parseSemver(obj.dismissedUpdateVersion)?.canonical || "",
     revision: Number.isSafeInteger(obj.revision) && obj.revision >= 0 ? obj.revision : 0,
   };
@@ -646,6 +660,7 @@ function createJobStore({ dataDir, instanceId }) {
   const JOBS_FILE = path.join(DATA_DIR, "jobs.json");
   const JOBS_LOCK = path.join(DATA_DIR, "jobs.lock");
   const MODELS_FILE = path.join(DATA_DIR, "models.json");
+  const MODELS_LOCK = path.join(DATA_DIR, "models.lock");
   const RATE_LIMITS_FILE = path.join(DATA_DIR, "rate-limits.json");
   const RATE_LIMITS_LOCK = path.join(DATA_DIR, "rate-limits.lock");
   fs.mkdirSync(SIGNALS_DIR, { recursive: true });
@@ -704,14 +719,28 @@ function createJobStore({ dataDir, instanceId }) {
     };
   }
 
-  function saveCachedModels(models, sourceKey) {
-    const entry = {
-      models: MODEL_CATALOG_SCHEMA.parse(models),
-      updatedAt: new Date().toISOString(),
-      ...(sourceKey !== undefined ? { sourceKey: MODEL_SOURCE_KEY_SCHEMA.parse(sourceKey) } : {}),
-    };
-    saveJson(MODELS_FILE, entry, instanceId);
-    return entry;
+  function isModelCacheStale(maxAgeMs = 24 * 60 * 60 * 1000) {
+    const { updatedAt } = loadCachedModels({ withMetadata: true });
+    const parsed = updatedAt ? Date.parse(updatedAt) : NaN;
+    return !Number.isFinite(parsed) || Date.now() - parsed > maxAgeMs;
+  }
+
+  function saveCachedModels(models, sourceKey, { expectedUpdatedAt } = {}) {
+    const parsedModels = MODEL_CATALOG_SCHEMA.parse(models);
+    const parsedSourceKey = sourceKey !== undefined ? MODEL_SOURCE_KEY_SCHEMA.parse(sourceKey) : undefined;
+    return withFileLock(MODELS_LOCK, instanceId, () => {
+      if (expectedUpdatedAt !== undefined) {
+        const currentUpdatedAt = loadCachedModels({ withMetadata: true }).updatedAt ?? null;
+        if (currentUpdatedAt !== expectedUpdatedAt) return null;
+      }
+      const entry = {
+        models: parsedModels,
+        updatedAt: new Date().toISOString(),
+        ...(parsedSourceKey !== undefined ? { sourceKey: parsedSourceKey } : {}),
+      };
+      saveJson(MODELS_FILE, entry, instanceId);
+      return entry;
+    });
   }
 
   function loadRateLimitsState() {
@@ -1077,7 +1106,7 @@ function createJobStore({ dataDir, instanceId }) {
     DATA_DIR, SIGNALS_DIR, TURNS_DIR, WORKTREES_DIR, SETTINGS_FILE, SETTINGS_LOCK, JOBS_FILE, JOBS_LOCK, MODELS_FILE,
     RATE_LIMITS_FILE, RATE_LIMITS_LOCK,
     refreshSettings, loadSettingsStrict, updateSettingsLocked, enforceSandbox,
-    loadCachedModels, saveCachedModels,
+    loadCachedModels, isModelCacheStale, saveCachedModels,
     loadRateLimits, reserveRateLimitsOrder, commitRateLimitsObservation, recordRateLimitsFailure,
     loadJobsStrict, loadJobs, isLiveForeignJob, isJobOwnerAlive, updateJobs, reconcileStaleJobs,
     signalName, writeCompletionSignal, readCompletionSignal, waitForTurnCompletion,
@@ -1094,7 +1123,7 @@ export {
   EFFORT_SCHEMA, SERVICE_TIER_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME,
   SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK, LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
   normalizeServiceTier, canonicalServiceTierAlias, dedupeModelServiceTiers, isSameServiceTier, resolveModelServiceTier,
-  formatServiceTierLabel, effectiveJobServiceTier,
+  resolveModelReasoningEffort, formatServiceTierLabel, effectiveJobServiceTier,
   defaultAgentName, sliceResponseText, sliceTailSurrogateSafe, truncateDiffText, truncateResponseText, archiveResponseText,
   sanitizeSettings, sanitizeJob, isPidAlive, ownerPid, saveJson, loadJson, loadJsonStrict, withFileLock, addJobEvent,
   buildTurnResponse, finishJobRecord, snapshotResponses, summarizeJob, signalName, createJobStore,
