@@ -1,0 +1,20 @@
+{
+  "name": "codex-overseer",
+  "version": "0.2.0",
+  "description": "Delegate to the local Codex runtime and manage its jobs from Claude Code.",
+  "author": { "name": "Codex Overseer contributors" },
+  "userConfig": {
+    "proxy_url": {
+      "type": "string",
+      "title": "Codex proxy URL",
+      "description": "HTTP(S) proxy for Codex only, e.g. http://127.0.0.1:8766. Use inherit for the shell environment.",
+      "default": "inherit"
+    },
+    "codex_path": {
+      "type": "string",
+      "title": "Codex executable",
+      "description": "Absolute path to Codex, e.g. /opt/homebrew/bin/codex. Use auto for the usual binary lookup.",
+      "default": "auto"
+    }
+  }
+}

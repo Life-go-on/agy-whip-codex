@@ -15,7 +15,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "build:ui": "node scripts/build-ui.mjs"
+    "build:ui": "node scripts/build-ui.mjs",
+    "build:marketplace": "node scripts/build-claude-marketplace.mjs",
+    "test": "node --test test/claude-code.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

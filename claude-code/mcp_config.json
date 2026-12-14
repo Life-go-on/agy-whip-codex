@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "overseer": {
+      "env": {
+        "HTTP_PROXY": "http://127.0.0.1:8766",
+        "HTTPS_PROXY": "http://127.0.0.1:8766",
+        "WSS_PROXY": "http://127.0.0.1:8766",
+        "ALL_PROXY": "http://127.0.0.1:8766",
+        "NO_PROXY": "localhost,127.0.0.1,::1,.local",
+        "http_proxy": "http://127.0.0.1:8766",
+        "https_proxy": "http://127.0.0.1:8766",
+        "wss_proxy": "http://127.0.0.1:8766",
+        "all_proxy": "http://127.0.0.1:8766",
+        "no_proxy": "localhost,127.0.0.1,::1,.local"
+      }
+    }
+  }
+}

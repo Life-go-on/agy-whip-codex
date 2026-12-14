@@ -22,6 +22,7 @@ import {
   snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier, worktreeGit } from "./codex-runtime.mjs";
+import { formatConsoleResult } from "./claude-console.mjs";
 import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
 import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
@@ -40,11 +41,14 @@ function parseArg(flag) {
   return eq ? eq.slice(prefix.length) : undefined;
 }
 
+const CLAUDE_CODE = process.argv.includes("--claude-code");
+const CLAUDE_SESSION_ID = SESSION_ID_SCHEMA.safeParse(process.env.CLAUDE_CODE_SESSION_ID).data;
+const SESSION_ID_LABEL = CLAUDE_CODE ? "Claude Code session ID" : "Antigravity Conversation ID";
 const INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(8).toString("hex")}`;
 const store = createJobStore({
-  dataDir: parseArg("--data-dir") ||
-    process.env.PLUGIN_DATA ||
-    path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", path.basename(PLUGIN_ROOT)),
+  dataDir: parseArg("--data-dir") || (CLAUDE_CODE
+    ? process.env.CODEX_OVERSEER_CLAUDE_DATA_DIR || path.join(os.homedir(), ".claude", "codex-overseer")
+    : process.env.PLUGIN_DATA || path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", path.basename(PLUGIN_ROOT))),
   instanceId: INSTANCE_ID,
 });
 const { DATA_DIR, WORKTREES_DIR } = store;
@@ -296,6 +300,9 @@ function extractSessionId(explicitSessionId, extra) {
     return explicitSessionId;
   }
   const meta = extra?._meta;
+  if (CLAUDE_CODE) {
+    return CLAUDE_SESSION_ID ?? SESSION_ID_SCHEMA.safeParse(meta?.sessionId).data;
+  }
   const candidate =
     meta?.conversationId ||
     meta?.sessionId ||
@@ -311,7 +318,10 @@ function appSessionId(args, extra) {
 }
 
 function assertConversationScope(sessionId, extra) {
-  if (sessionId === undefined) return;
+  if (sessionId === undefined) {
+    if (CLAUDE_CODE) throw new Error("Claude Code session ID unavailable; pass the current session_id explicitly.");
+    return;
+  }
   const meta = extra?._meta;
   const conversationIds = [meta?.["com.google.antigravity/conversationId"], meta?.conversationId];
   if (conversationIds.some((id) => typeof id === "string" && id.trim() && id !== sessionId)) {
@@ -471,13 +481,17 @@ function formatJobReplyForModel(job, extraNote = "") {
   if (job.worktreePath) lines.push(`worktree: ${job.worktreePath}`);
   if (extraNote) lines.push(`note: ${extraNote}`);
   const response = job.lastResponse.length > MAX_MODEL_RESPONSE_CHARS
-    ? `${sliceResponseText(job.lastResponse, MAX_MODEL_RESPONSE_CHARS)}\n（回复已截断，可在侧边栏查看更多）`
+    ? `${sliceResponseText(job.lastResponse, MAX_MODEL_RESPONSE_CHARS)}\n${CLAUDE_CODE
+      ? "(Response truncated; use codex_manage_get_snapshot with detail=response.)"
+      : "（回复已截断，可在侧边栏查看更多）"}`
     : job.lastResponse;
 
   if (job.status === "running") {
     const script = path.join(PLUGIN_ROOT, "scripts", "wait-job.mjs");
     lines.push(
-      "\n任务仍在后台执行。请用 run_command 异步运行以下命令，收到完成通知后调用一次 codex_status。",
+      CLAUDE_CODE
+        ? "\nTask is still running. Run the following command with Bash run_in_background=true. After its completion notification, call codex_status once. If background Bash is unavailable, use codex_status to check the job."
+        : "\n任务仍在后台执行。请用 run_command 异步运行以下命令，收到完成通知后调用一次 codex_status。",
       `node ${quoteWaitArg(script)} --data-dir ${quoteWaitArg(DATA_DIR)} --job ${quoteWaitArg(job.jobId)} --whip ${job.whipCount}`
     );
   } else if (job.status === "completed") {
@@ -495,7 +509,7 @@ const server = new McpServer({
   version: VERSION,
 });
 
-server.registerResource(
+if (!CLAUDE_CODE) server.registerResource(
   "codex-monitor-ui",
   APP_URI,
   {
@@ -519,7 +533,7 @@ server.registerResource(
   })
 );
 
-server.registerTool(
+if (!CLAUDE_CODE) server.registerTool(
   "open_codex_monitor",
   {
     title: "Codex 监工",
@@ -575,14 +589,18 @@ server.registerTool(
   {
     title: "派活给 Codex",
     description:
-      "Dispatch a new task to the official native Codex runtime (`codex app-server`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor.",
+      CLAUDE_CODE
+        ? "Dispatch a task to local Codex only when the user explicitly requests Codex. Pass the absolute project cwd. Defaults to the current Claude Code session."
+        : "Dispatch a new task to the official native Codex runtime (`codex app-server`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor.",
     inputSchema: {
       prompt: z.string().min(1).describe("Detailed, structured task specification for Codex."),
       session_id: SESSION_ID_SCHEMA
-        .describe("Current Antigravity Conversation ID to isolate this job to the active session."),
+        .describe(`Current ${SESSION_ID_LABEL} to isolate this job to the active session.`),
       title: z.string().optional().describe("Short human-readable title shown in the sidebar monitor."),
       agent_name: AGENT_NAME.optional().describe("Role name for this worker in the monitor and blackboard."),
-      enable_board: z.boolean().optional().describe("Enable the conversation blackboard. Defaults to true with an explicit session_id."),
+      enable_board: z.boolean().optional().describe(CLAUDE_CODE
+        ? "Enable the conversation blackboard. Defaults to true for the bound session."
+        : "Enable the conversation blackboard. Defaults to true with an explicit session_id."),
       worktree: z.boolean().optional().describe("Run writable jobs in a detached Git worktree created from HEAD."),
       cwd: z.string().optional().describe("Absolute working directory path for Codex."),
       sandbox: SANDBOX_ENUM.optional().describe(
@@ -618,6 +636,9 @@ server.registerTool(
     if (drift) return formatDispatchSyncGate(drift, "codex_dispatch");
     const { sandbox: effectiveSandbox, downgraded } = store.enforceSandbox(args.sandbox);
 
+    if (CLAUDE_CODE && (!args.cwd || !path.isAbsolute(args.cwd))) {
+      return textResult("Pass the absolute project working directory as cwd.", true);
+    }
     const effectiveModel = (args.model || settings.model || DEFAULT_SETTINGS.model).trim();
     const effectiveEffort =
       args.reasoning_effort || settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort;
@@ -633,7 +654,7 @@ server.registerTool(
       jobId,
       sessionId: sid,
       agentName: args.agent_name ?? defaultAgentName(jobId),
-      enableBoard: Boolean(args.session_id) && args.enable_board !== false,
+      enableBoard: Boolean(CLAUDE_CODE ? sid : args.session_id) && args.enable_board !== false,
       developerInstructions: args.developer_instructions,
       ownerInstanceId: INSTANCE_ID,
       launchNonce,
@@ -704,7 +725,7 @@ server.registerTool(
       "Send follow-up review feedback or rework instructions on an existing Codex thread. Reapplies the current sandbox ceiling, increments the whip counter, and supports async anti-timeout waiting.",
     inputSchema: {
       job_id: z.string().describe("The job_id previously returned by codex_dispatch."),
-      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the job lookup."),
+      session_id: SESSION_ID_SCHEMA.describe(`Optional ${SESSION_ID_LABEL} to scope the job lookup.`),
       prompt: z.string().min(1).describe("Specific bugs, failing tests, diff issues, and required fixes."),
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
@@ -835,7 +856,7 @@ server.registerTool(
       "Check job status and read the final response and git diff summary. Omit job_id to list recent jobs. Use codex_trace to inspect execution events.",
     inputSchema: {
       job_id: z.string().optional().describe("Specific job_id to inspect; omit to list recent jobs."),
-      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup or list."),
+      session_id: SESSION_ID_SCHEMA.describe(`Optional ${SESSION_ID_LABEL} to scope the lookup or list.`),
       wait_seconds: z
         .number()
         .min(0)
@@ -893,7 +914,7 @@ server.registerTool(
     description: "Read retained execution events for a job in chronological order. Filter by event types and paginate with next_offset.",
     inputSchema: {
       job_id: z.string().trim().min(1).describe("The job_id to inspect."),
-      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup."),
+      session_id: SESSION_ID_SCHEMA.describe(`Optional ${SESSION_ID_LABEL} to scope the lookup.`),
       types: z.array(z.string().trim().min(1)).optional()
         .describe("Include only these types, e.g. cmd, patch, tool, search, think, error, agent, delta, dispatch, whip, done, abort."),
       offset: z.number().int().min(0).optional().describe("Number of matching events to skip (default 0)."),
@@ -926,7 +947,7 @@ server.registerTool(
     description: "Request a running Codex task to stop via its detached runner.",
     inputSchema: {
       job_id: z.string().describe("Running job_id to abort."),
-      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup."),
+      session_id: SESSION_ID_SCHEMA.describe(`Optional ${SESSION_ID_LABEL} to scope the lookup.`),
       reason: z.string().optional().describe("Reason for aborting."),
       whip_count: z.number().int().min(0).optional(),
     },
@@ -1079,7 +1100,7 @@ server.registerTool("board_pin", {
   return textResult(JSON.stringify({ key }));
 });
 
-server.registerTool("board_clear", {
+if (!CLAUDE_CODE) server.registerTool("board_clear", {
   description: "Clear pins and messages for the explicit conversation.",
   inputSchema: { session_id: REQUIRED_SESSION_ID },
 }, ({ session_id }, extra) => {
@@ -1088,8 +1109,33 @@ server.registerTool("board_clear", {
   return textResult("Board cleared.");
 });
 
-// ================= App-only hidden tools =================
+// ================= Host management tools =================
 const APP_ONLY_META = { ui: { visibility: ["app"] } };
+const DESTRUCTIVE_APP_TOOLS = new Set(["app_board_clear", "app_delete_job", "app_clear_history"]);
+const CLAUDE_DETAIL_FIELDS = CLAUDE_CODE ? {
+  detail: z.enum(["summary", "prompt", "response", "diff"]).optional(),
+  whip_count: z.number().int().min(0).optional(),
+  offset: z.number().int().min(0).optional().describe("Text page offset returned as nextOffset."),
+} : {};
+
+function registerAppTool(name, config, handler) {
+  if (!CLAUDE_CODE) return server.registerTool(name, { ...config, _meta: APP_ONLY_META }, handler);
+  if (name === "app_ack_dragon_context") return;
+  const destructive = DESTRUCTIVE_APP_TOOLS.has(name);
+  const boardTool = name.startsWith("app_board_");
+  return server.registerTool(name.replace(/^app_/, "codex_manage_"), {
+    ...config,
+    description: destructive ? `${config.description} Ask for user confirmation first.` : config.description,
+    inputSchema: {
+      ...config.inputSchema,
+      ...(boardTool ? { session_id: SESSION_ID_SCHEMA } : {}),
+      ...(destructive ? { confirm: z.literal(true).describe("Set only after explicit user confirmation.") } : {}),
+    },
+  }, async ({ confirm, ...args }, extra) => {
+    const scopedArgs = boardTool ? { ...args, session_id: appSessionId(args, extra) } : args;
+    return formatConsoleResult(name, args, await handler(scopedArgs, extra));
+  });
+}
 const SCOPE_ENUM = z.enum(["session", "all"]);
 const APP_SNAPSHOT_SELECTION = {
   selected_job_id: z.string().optional(),
@@ -1097,70 +1143,80 @@ const APP_SNAPSHOT_SELECTION = {
   session_id: SESSION_ID_SCHEMA,
 };
 
-server.registerTool("app_board_post", {
+registerAppTool("app_board_post", {
   description: "Post a user message to the bound conversation.",
   inputSchema: { session_id: REQUIRED_SESSION_ID, ...boardPostFields },
-  _meta: APP_ONLY_META,
 }, ({ session_id, ...message }, extra) => {
   assertConversationScope(session_id, extra);
   postBoardMessage(DATA_DIR, session_id, { ...message, from: "user" });
   return textResult("Posted.");
 });
 
-server.registerTool("app_board_pin", {
+registerAppTool("app_board_pin", {
   description: "Pin a user decision to the bound conversation.",
   inputSchema: { session_id: REQUIRED_SESSION_ID, ...boardPinFields },
-  _meta: APP_ONLY_META,
 }, ({ session_id, ...pin }, extra) => {
   assertConversationScope(session_id, extra);
   upsertBoardPin(DATA_DIR, session_id, { ...pin, updatedBy: "user" });
   return textResult("Pinned.");
 });
 
-server.registerTool("app_board_unpin", {
+registerAppTool("app_board_unpin", {
   description: "Unpin a card from the bound conversation.",
   inputSchema: { session_id: REQUIRED_SESSION_ID, key: boardPinFields.key },
-  _meta: APP_ONLY_META,
 }, ({ session_id, key }, extra) => {
   assertConversationScope(session_id, extra);
   removeBoardPin(DATA_DIR, session_id, key);
   return textResult("Unpinned.");
 });
 
-server.registerTool("app_board_clear", {
+registerAppTool("app_board_clear", {
   description: "Clear pins and messages from the bound conversation.",
   inputSchema: { session_id: REQUIRED_SESSION_ID },
-  _meta: APP_ONLY_META,
 }, ({ session_id }, extra) => {
   assertConversationScope(session_id, extra);
   clearBoard(DATA_DIR, session_id);
   return textResult("Board cleared.");
 });
 
-server.registerTool(
+registerAppTool(
   "app_get_snapshot",
   {
-    title: "App Snapshot",
-    description: "Internal UI polling endpoint.",
+    title: CLAUDE_CODE ? "Codex console" : "App Snapshot",
+    description: CLAUDE_CODE
+      ? "View jobs, session history, quota and settings; with job_id inspect a job or page through its prompts, replies or diff. Use codex_trace for events."
+      : "Internal UI polling endpoint.",
     inputSchema: {
       job_id: z.string().optional(),
       refresh_git: z.boolean().optional(),
-      include_prompts: z.boolean().optional(),
-      include_responses: z.boolean().optional(),
+      ...(CLAUDE_CODE ? CLAUDE_DETAIL_FIELDS : {
+        include_prompts: z.boolean().optional(),
+        include_responses: z.boolean().optional(),
+      }),
       scope: SCOPE_ENUM.optional(),
       session_id: SESSION_ID_SCHEMA,
     },
-    _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
+    if (CLAUDE_CODE && !args.job_id && ((args.detail && args.detail !== "summary") || args.refresh_git)) {
+      return textResult("Pass job_id to inspect a specific job.", true);
+    }
     const allJobs = reconcileIfNeeded();
+    if (CLAUDE_CODE && args.job_id && !allJobs.some((job) => job.jobId === args.job_id &&
+      (job.sessionId === sid || (args.scope === "all" && !job.sessionId)))) {
+      return jobNotFound(args.job_id);
+    }
     const snap = await buildAppSnapshot(
       args?.job_id,
       Boolean(args?.refresh_git),
       args.scope ?? "session",
       sid,
-      { allJobs, includePrompts: args.include_prompts, includeResponses: args.include_responses }
+      {
+        allJobs,
+        includePrompts: CLAUDE_CODE ? args.detail === "prompt" : args.include_prompts,
+        includeResponses: CLAUDE_CODE ? args.detail === "response" : args.include_responses,
+      }
     );
     maybeScheduleQuotaRefresh(allJobs);
     updateChecker.maybeScheduleCheck();
@@ -1168,11 +1224,10 @@ server.registerTool(
   }
 );
 
-server.registerTool("app_refresh_quota", {
+registerAppTool("app_refresh_quota", {
   title: "App Refresh Quota",
   description: "Refresh Codex account quota for the sidebar.",
   inputSchema: APP_SNAPSHOT_SELECTION,
-  _meta: APP_ONLY_META,
 }, async (args, extra) => {
   const sid = appSessionId(args, extra);
   const { quotaError } = await runMetadataProbe({ updateModels: false });
@@ -1180,11 +1235,10 @@ server.registerTool("app_refresh_quota", {
   return { ...textResult(quotaError || "ok", Boolean(quotaError)), structuredContent: snap };
 });
 
-server.registerTool("app_dismiss_update", {
+registerAppTool("app_dismiss_update", {
   title: "App Dismiss Update",
   description: "Dismiss the indicated release if it is still available.",
   inputSchema: { version: z.string().min(1), ...APP_SNAPSHOT_SELECTION },
-  _meta: APP_ONLY_META,
 }, async (args, extra) => {
   const sid = appSessionId(args, extra);
   const matchesAvailableUpdate = ({ dismissedUpdateVersion }) =>
@@ -1202,7 +1256,7 @@ server.registerTool("app_dismiss_update", {
   return { ...textResult("ok"), structuredContent: snap };
 });
 
-server.registerTool(
+registerAppTool(
   "app_update_settings",
   {
     title: "App Update Settings",
@@ -1219,7 +1273,6 @@ server.registerTool(
       scope: SCOPE_ENUM.optional(),
       session_id: SESSION_ID_SCHEMA,
     },
-    _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
@@ -1250,10 +1303,9 @@ server.registerTool(
   }
 );
 
-server.registerTool("app_ack_dragon_context", {
+registerAppTool("app_ack_dragon_context", {
   description: "Acknowledge Dragon-Speak context attached by the app.",
   inputSchema: { session_id: SESSION_ID_SCHEMA, level: DRAGON_SPEAK_ENUM, revision: z.number().int().min(0).optional() },
-  _meta: APP_ONLY_META,
 }, (args, extra) => {
   const hostSid = extractSessionId(undefined, extra);
   assertConversationScope(args.session_id, extra);
@@ -1276,7 +1328,7 @@ server.registerTool("app_ack_dragon_context", {
   };
 });
 
-server.registerTool(
+registerAppTool(
   "app_control_engine",
   {
     title: "App Control Engine",
@@ -1285,7 +1337,6 @@ server.registerTool(
       action: z.enum(["refresh_models", "start", "stop", "restart"]),
       ...APP_SNAPSHOT_SELECTION,
     },
-    _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
@@ -1302,7 +1353,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerAppTool(
   "app_abort_job",
   {
     title: "App Abort Job",
@@ -1313,7 +1364,6 @@ server.registerTool(
       scope: SCOPE_ENUM.optional(),
       session_id: SESSION_ID_SCHEMA,
     },
-    _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
@@ -1326,7 +1376,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerAppTool(
   "app_delete_job",
   {
     title: "App Delete Job",
@@ -1336,7 +1386,6 @@ server.registerTool(
       scope: SCOPE_ENUM.optional(),
       session_id: SESSION_ID_SCHEMA,
     },
-    _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
@@ -1365,16 +1414,17 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerAppTool(
   "app_clear_history",
   {
     title: "App Clear History",
-    description: "Clear terminal history for the bound session, or unscoped history in the All History view.",
+    description: CLAUDE_CODE
+      ? "Clear terminal job records for this session, or across all Claude Code sessions only when scope=all. Running jobs and jobs with worktrees are retained."
+      : "Clear terminal history for the bound session, or unscoped history in the All History view.",
     inputSchema: {
       scope: SCOPE_ENUM.optional(),
       session_id: SESSION_ID_SCHEMA,
     },
-    _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const sid = appSessionId(args, extra);
