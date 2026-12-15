@@ -295,9 +295,9 @@ export function clearBoard(dataDir, sessionId, options = {}) {
     }
     const removedPins = prevPins - board.pins.length;
     const removedMessages = prevMessages - board.messages.length;
-    if (clearAllMessages || (removedMessages > 0 && board.messages.length === 0)) {
+    if (clearAllMessages || (hasMessageFilter && board.messages.length === 0)) {
       signalAction = { type: "remove" };
-    } else if (removedMessages > 0) {
+    } else if (hasMessageFilter) {
       signalAction = {
         type: "sync",
         seq: board.seq,

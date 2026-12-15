@@ -270,7 +270,7 @@ function runMetadataProbe({ bypassCooldown = false, updateModels = true, silent 
           store.saveCachedModels(
             res.models,
             res.sourceKey,
-            flight.silent ? { expectedUpdatedAt: flight.startedUpdatedAt } : {}
+            !flight.showModelStatus ? { expectedUpdatedAt: flight.startedUpdatedAt } : {}
           );
           lastEngineError = undefined;
         } catch (error) {
@@ -512,7 +512,7 @@ function formatJobReplyForModel(job, extraNote = "") {
     const script = path.join(PLUGIN_ROOT, "scripts", "wait-job.mjs");
     let keepaliveUntil = null;
     if (store.refreshSettings().cacheKeepAlive) {
-      const turnStartedMs = Date.parse(job.prompts?.at(-1)?.at || job.startedAt);
+      const turnStartedMs = Date.parse(job.prompts?.at(-1)?.ts || job.startedAt);
       const baseSec = Number.isFinite(turnStartedMs) ? Math.floor(turnStartedMs / 1000) : Math.floor(Date.now() / 1000);
       const deadlineSec = baseSec + 9 * 240 + 60;
       if (deadlineSec - Math.floor(Date.now() / 1000) >= 240) {
