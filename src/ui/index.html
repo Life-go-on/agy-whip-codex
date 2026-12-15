@@ -376,6 +376,17 @@
     .section-head:hover {
       background: transparent;
     }
+    #settings-toggle .section-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .section-chev {
+      color: var(--ink-3);
+      transition: transform 0.16s ease;
+    }
+    #settings-toggle:hover .section-chev { color: var(--ink-2); }
+    #settings-toggle[aria-expanded="true"] .section-chev { transform: rotate(90deg); }
 
     .section-title {
       flex-shrink: 0;
@@ -977,17 +988,20 @@
       color: var(--ink-3);
       font-size: 11.5px;
     }
-    .dragon-dock .toast { color: var(--ink-3); }
+    .dragon-label { flex-shrink: 0; max-width: 100%; white-space: nowrap; }
+    .dragon-dock .toast:empty { display: none; }
+    .dragon-dock .toast { color: var(--ink-3); white-space: normal; }
     .dragon-dock .toast.err { color: var(--err); }
     .dragon-seg {
-      grid-template-columns: repeat(4, auto);
+      grid-template-columns: none;
+      grid-auto-flow: column;
       gap: 2px;
       padding: 3px;
       border-radius: 999px;
     }
     .dragon-seg button { padding: 3px 8px; border-radius: 999px; }
     .dragon-seg button.active { box-shadow: none; }
-    .dragon-seg button.active:not([data-dragon-level="L0"]) {
+    .dragon-seg button.active:not([data-dragon-level="L0"], [data-keep-alive="false"]) {
       background: var(--accent-soft);
       color: var(--accent);
     }
@@ -1033,7 +1047,12 @@
     <div class="main-view" id="jobs-view">
     <section class="surface">
       <button type="button" class="section-head" id="settings-toggle" aria-expanded="true" aria-controls="settings-body">
-        <span class="section-title">模型与思考强度</span>
+        <span class="section-title">
+          <svg class="section-chev" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+            <path d="M2.5 1 8.5 5 2.5 9Z" fill="currentColor"/>
+          </svg>
+          模型与思考强度
+        </span>
         <span class="section-meta" id="settings-summary">gpt-6.2-sol · high</span>
       </button>
       <div class="settings-body" id="settings-body">
@@ -1202,14 +1221,21 @@
     </section>
     <footer class="dragon-dock">
       <div class="dragon-label">
+        <span id="keep-alive-label">保活</span>
+        <div class="seg dragon-seg" role="group" aria-labelledby="keep-alive-label">
+          <button type="button" class="active" data-keep-alive="false" aria-pressed="true" title="关闭：最省上下文，任务跑完再唤醒">关</button>
+          <button type="button" data-keep-alive="true" aria-pressed="false" title="开启：等待 Codex 时每 4 分钟轻唤醒一次续命缓存（最多 9 次，覆盖约 41 分钟）">4m</button>
+        </div>
+      </div>
+      <div class="dragon-label">
         <span id="dragon-label">龙语</span>
         <span class="toast" id="dragon-status" role="status"></span>
-      </div>
-      <div class="seg dragon-seg" id="dragon-seg" role="group" aria-labelledby="dragon-label">
-        <button type="button" class="active" data-dragon-level="L0" aria-pressed="true" title="L0 关闭（正常工程表述）">L0</button>
-        <button type="button" data-dragon-level="L1" aria-pressed="false" title="L1 轻度审慎">L1</button>
-        <button type="button" data-dragon-level="L2" aria-pressed="false" title="L2 标准纯血龙语">L2</button>
-        <button type="button" data-dragon-level="L3" aria-pressed="false" title="L3 重度递归龙语">L3</button>
+        <div class="seg dragon-seg" id="dragon-seg" role="group" aria-labelledby="dragon-label">
+          <button type="button" class="active" data-dragon-level="L0" aria-pressed="true" title="L0 关闭（正常工程表述）">L0</button>
+          <button type="button" data-dragon-level="L1" aria-pressed="false" title="L1 轻度审慎">L1</button>
+          <button type="button" data-dragon-level="L2" aria-pressed="false" title="L2 标准纯血龙语">L2</button>
+          <button type="button" data-dragon-level="L3" aria-pressed="false" title="L3 重度递归龙语">L3</button>
+        </div>
       </div>
     </footer>
     <div class="toast" id="markdown-status" role="status"></div>

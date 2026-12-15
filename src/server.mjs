@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
-  boardPinFields, boardPostFields, boardReadFields, clearBoard, listBoardSummaries,
+  boardClearFields, boardPinFields, boardPostFields, boardReadFields, clearBoard, listBoardSummaries,
   postBoardMessage, readBoard, removeBoardPin, upsertBoardPin,
 } from "./board-store.mjs";
 import {
@@ -18,8 +18,8 @@ import {
   AGENT_NAME, DEFAULT_SETTINGS, EFFORT_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS, MAX_MODEL_RESPONSE_CHARS,
   MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, REQUIRED_SESSION_ID, SANDBOX_ENUM, SESSION_ID_SCHEMA,
   addJobEvent, archiveResponseText, buildTurnResponse, createJobStore, defaultAgentName, effectiveJobServiceTier,
-  finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid, resolveModelServiceTier, sliceResponseText,
-  snapshotResponses, summarizeJob,
+  finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid, resolveModelReasoningEffort, resolveModelServiceTier,
+  sliceResponseText, snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier, worktreeGit } from "./codex-runtime.mjs";
 import { formatConsoleResult } from "./claude-console.mjs";
@@ -66,9 +66,12 @@ const QUOTA_REFRESH_INTERVAL_MS = 5 * 60_000;
 const QUOTA_AUTO_MIN_INTERVAL_MS = 60_000;
 const QUOTA_UNSUPPORTED_RECHECK_MS = 30 * 60_000;
 const QUOTA_RETRY_COOLDOWN_MS = 15_000;
+const MODEL_RETRY_COOLDOWN_MS = 10 * 60_000;
 
 let nextReconcileAt = 0;
 let metadataProbeInFlight;
+let modelRefreshPending = false;
+let nextModelRetryAt = 0;
 let lastEngineError;
 
 function reconcileIfNeeded(jobs = store.loadJobs()) {
@@ -189,7 +192,7 @@ function abortJob(jobId, sessionId, reason, expectedWhipCount) {
 
 function engineSnapshot(jobs) {
   return {
-    state: metadataProbeInFlight?.updateModels ? "starting" : lastEngineError ? "error" : "idle",
+    state: metadataProbeInFlight?.showModelStatus ? "starting" : lastEngineError ? "error" : "idle",
     runningJobs: jobs.filter((job) => job.status === "running").length,
     lastError: lastEngineError,
   };
@@ -219,13 +222,14 @@ function saveProbedRateLimits(res, order) {
   return unsupported ? "Codex 额度不可用" : "刷新 Codex 额度失败";
 }
 
-function runMetadataProbe({ bypassCooldown = false, updateModels = true } = {}) {
+function runMetadataProbe({ bypassCooldown = false, updateModels = true, silent = false } = {}) {
   if (metadataProbeInFlight) {
     if (!updateModels || metadataProbeInFlight.includeModels) {
-      metadataProbeInFlight.updateModels ||= updateModels;
+      metadataProbeInFlight.showModelStatus ||= updateModels && !silent;
+      metadataProbeInFlight.silent &&= silent;
       return metadataProbeInFlight.promise;
     }
-    return metadataProbeInFlight.promise.then(() => runMetadataProbe({ bypassCooldown, updateModels }));
+    return metadataProbeInFlight.promise.then(() => runMetadataProbe({ bypassCooldown, updateModels, silent }));
   }
   if (!bypassCooldown && Date.now() < store.loadRateLimits().refresh.nextAttemptAtMs) {
     return Promise.resolve({ quotaError: "额度刷新暂缓，请稍后重试" });
@@ -233,7 +237,16 @@ function runMetadataProbe({ bypassCooldown = false, updateModels = true } = {}) 
   const client = new CodexAppServerClient({
     clientVersion: VERSION, version: VERSION, dataDir: DATA_DIR, pluginRoot: PLUGIN_ROOT,
   });
-  const flight = { client, updateModels, includeModels: updateModels };
+  // An empty model/list falls back to client.models. Never replace a real cache with built-ins.
+  if (silent) client.models = [];
+  const startedUpdatedAt = updateModels ? (store.loadCachedModels({ withMetadata: true }).updatedAt ?? null) : undefined;
+  const flight = {
+    client,
+    includeModels: updateModels,
+    showModelStatus: updateModels && !silent,
+    silent,
+    startedUpdatedAt,
+  };
   metadataProbeInFlight = flight;
   flight.promise = new Promise((resolve) => setImmediate(resolve)).then(async () => {
     const cancelled = { modelsError: "模型刷新已取消", quotaError: "额度刷新已取消" };
@@ -252,23 +265,44 @@ function runMetadataProbe({ bypassCooldown = false, updateModels = true } = {}) 
         res = { modelsError: error };
       }
       if (metadataProbeInFlight !== flight) return cancelled;
-      const quotaError = saveProbedRateLimits(res, order);
+      const quotaError = flight.silent && !res.rateLimitsRaw ? undefined : saveProbedRateLimits(res, order);
 
-      if (flight.updateModels) {
+      let modelsError;
+      if (flight.includeModels) {
         try {
-          if (!res.models?.length) throw res.modelsError || new Error("Codex 未返回可用模型");
-          store.saveCachedModels(res.models, res.sourceKey);
+          if (res.modelsError || !res.models?.length) throw res.modelsError || new Error("Codex 未返回可用模型");
+          store.saveCachedModels(
+            res.models,
+            res.sourceKey,
+            !flight.showModelStatus ? { expectedUpdatedAt: flight.startedUpdatedAt } : {}
+          );
           lastEngineError = undefined;
         } catch (error) {
-          lastEngineError = error?.message || String(error);
+          modelsError = error?.message || String(error);
+          if (flight.showModelStatus) lastEngineError = modelsError;
         }
       }
-      return { modelsError: flight.updateModels ? lastEngineError : undefined, quotaError };
+      return { modelsError, quotaError };
     } finally {
       if (metadataProbeInFlight === flight) metadataProbeInFlight = undefined;
     }
   });
   return flight.promise;
+}
+
+async function maybeRefreshStaleModels() {
+  if (modelRefreshPending || metadataProbeInFlight?.includeModels || Date.now() < nextModelRetryAt) return;
+  modelRefreshPending = true;
+  try {
+    if (!store.isModelCacheStale()) return;
+    const { modelsError } = await runMetadataProbe({ bypassCooldown: true, silent: true });
+    if (!modelsError) return;
+  } catch {
+    // Keep serving the cached catalog if the background probe fails.
+  } finally {
+    modelRefreshPending = false;
+  }
+  nextModelRetryAt = Date.now() + MODEL_RETRY_COOLDOWN_MS;
 }
 
 function maybeScheduleQuotaRefresh(allJobs, nowMs = Date.now()) {
@@ -488,12 +522,23 @@ function formatJobReplyForModel(job, extraNote = "") {
 
   if (job.status === "running") {
     const script = path.join(PLUGIN_ROOT, "scripts", "wait-job.mjs");
+    let keepaliveUntil = null;
+    if (!CLAUDE_CODE && store.refreshSettings().cacheKeepAlive) {
+      const turnStartedMs = Date.parse(job.prompts?.at(-1)?.ts || job.startedAt);
+      const baseSec = Number.isFinite(turnStartedMs) ? Math.floor(turnStartedMs / 1000) : Math.floor(Date.now() / 1000);
+      const deadlineSec = baseSec + 9 * 240 + 60;
+      if (deadlineSec - Math.floor(Date.now() / 1000) >= 240) {
+        keepaliveUntil = deadlineSec;
+      }
+    }
     lines.push(
       CLAUDE_CODE
         ? "\nTask is still running. Run the following command with Bash run_in_background=true. After its completion notification, call codex_status once. If background Bash is unavailable, use codex_status to check the job."
         : "\n任务仍在后台执行。请用 run_command 异步运行以下命令，收到完成通知后调用一次 codex_status。",
-      `node ${quoteWaitArg(script)} --data-dir ${quoteWaitArg(DATA_DIR)} --job ${quoteWaitArg(job.jobId)} --whip ${job.whipCount}`
+      `node ${quoteWaitArg(script)} --data-dir ${quoteWaitArg(DATA_DIR)} --job ${quoteWaitArg(job.jobId)} --whip ${job.whipCount}` +
+        (keepaliveUntil ? ` --keepalive-until ${keepaliveUntil}` : "")
     );
+    if (keepaliveUntil) lines.push('若返回 {"keepalive":1}，严禁输出正文或调用 codex_status，立即原样重跑同一条 wait-job.mjs 命令。');
   } else if (job.status === "completed") {
     if (job.diffStat) lines.push(`\ngit diff --stat:\n${job.diffStat.slice(0, 4000)}`);
     lines.push(`\n=== Codex 回复 ===\n${response || "(无文本输出)"}`);
@@ -568,6 +613,7 @@ if (!CLAUDE_CODE) server.registerTool(
       }
     }
     const snap = buildCompactSnapshot(args.job_id, sid);
+    setImmediate(maybeRefreshStaleModels);
     const activeModelPreset = snap.models.find((m) => m.id === snap.settings.model);
     const configTier = snap.settings.serviceTier ? null : readLocalConfigServiceTier();
     const tierPart = snap.settings.serviceTier
@@ -640,9 +686,10 @@ server.registerTool(
       return textResult("Pass the absolute project working directory as cwd.", true);
     }
     const effectiveModel = (args.model || settings.model || DEFAULT_SETTINGS.model).trim();
-    const effectiveEffort =
-      args.reasoning_effort || settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort;
     const modelPreset = store.loadCachedModels().find((m) => m.id === effectiveModel);
+    const effectiveEffort = args.reasoning_effort
+      ? args.reasoning_effort
+      : resolveModelReasoningEffort(settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort, modelPreset);
     const rawServiceTier = args.service_tier !== undefined ? args.service_tier : settings.serviceTier;
     const effectiveServiceTier = resolveModelServiceTier(rawServiceTier, modelPreset);
     const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
@@ -768,9 +815,14 @@ server.registerTool(
         const policy = store.enforceSandbox(target.sandbox);
         target.sandbox = policy.sandbox;
         downgraded = policy.downgraded;
+        const switchedModel = Boolean(args.model?.trim() && args.model.trim() !== target.model);
         if (args.model?.trim()) target.model = args.model.trim();
-        if (args.reasoning_effort) target.reasoningEffort = args.reasoning_effort;
         const modelPreset = store.loadCachedModels().find((m) => m.id === target.model);
+        if (args.reasoning_effort) {
+          target.reasoningEffort = args.reasoning_effort;
+        } else if (switchedModel) {
+          target.reasoningEffort = resolveModelReasoningEffort(target.reasoningEffort, modelPreset);
+        }
         if (args.model?.trim() && target.serviceTier) {
           target.serviceTier = resolveModelServiceTier(target.serviceTier, modelPreset);
         }
@@ -1101,12 +1153,17 @@ server.registerTool("board_pin", {
 });
 
 if (!CLAUDE_CODE) server.registerTool("board_clear", {
-  description: "Clear pins and messages for the explicit conversation.",
-  inputSchema: { session_id: REQUIRED_SESSION_ID },
-}, ({ session_id }, extra) => {
+  description:
+    "Clear or selectively prune pins and messages for the explicit conversation. Omit optional filters to clear everything, pass target ('pins' | 'messages' | 'all') to clear one section, or pass pin_keys / message_seqs / before_seq to remove specific entries.",
+  inputSchema: z.object({ session_id: REQUIRED_SESSION_ID, ...boardClearFields }).strict(),
+}, ({ session_id, ...options }, extra) => {
   assertConversationScope(session_id, extra);
-  clearBoard(DATA_DIR, session_id);
-  return textResult("Board cleared.");
+  try {
+    const summary = clearBoard(DATA_DIR, session_id, options);
+    return textResult(JSON.stringify(summary));
+  } catch (error) {
+    return textResult(`清理黑板失败: ${error?.message || String(error)}`, true);
+  }
 });
 
 // ================= Host management tools =================
@@ -1218,7 +1275,10 @@ registerAppTool(
         includeResponses: CLAUDE_CODE ? args.detail === "response" : args.include_responses,
       }
     );
-    maybeScheduleQuotaRefresh(allJobs);
+    setImmediate(() => {
+      void maybeRefreshStaleModels();
+      maybeScheduleQuotaRefresh(allJobs);
+    });
     updateChecker.maybeScheduleCheck();
     return { content: [{ type: "text", text: "ok" }], structuredContent: snap };
   }
@@ -1260,7 +1320,9 @@ registerAppTool(
   "app_update_settings",
   {
     title: "App Update Settings",
-    description: "Persist user-selected Codex defaults, Dragon-Speak level, and Markdown display preference.",
+    description: CLAUDE_CODE
+      ? "Persist Codex defaults, Dragon-Speak level and Markdown display preferences."
+      : "Persist Codex defaults, Dragon-Speak level, Markdown display and cache keepalive preferences.",
     inputSchema: {
       model: z.string().min(1).optional(),
       reasoning_effort: EFFORT_SCHEMA.optional(),
@@ -1268,6 +1330,7 @@ registerAppTool(
       sandbox: SANDBOX_ENUM.optional(),
       dragon_speak_level: DRAGON_SPEAK_ENUM.optional(),
       render_markdown: z.boolean().optional(),
+      ...(!CLAUDE_CODE ? { cache_keep_alive: z.boolean().optional() } : {}),
       max_wait_seconds: z.number().min(5).max(50).optional(),
       selected_job_id: z.string().optional(),
       scope: SCOPE_ENUM.optional(),
@@ -1278,18 +1341,22 @@ registerAppTool(
     const sid = appSessionId(args, extra);
     try {
       store.updateSettingsLocked((next) => {
+        const prevModel = next.model;
         if (args.model) next.model = args.model.trim();
-        if (args.reasoning_effort) next.reasoningEffort = args.reasoning_effort;
-        if (args.service_tier !== undefined) {
+        if (args.reasoning_effort) {
+          next.reasoningEffort = args.reasoning_effort;
+        } else if (args.model && next.model !== prevModel) {
           const modelPreset = store.loadCachedModels().find((m) => m.id === next.model);
-          next.serviceTier = resolveModelServiceTier(args.service_tier, modelPreset);
-        } else if (args.model && next.serviceTier) {
+          next.reasoningEffort = resolveModelReasoningEffort(next.reasoningEffort, modelPreset);
+        }
+        if (args.service_tier !== undefined || (args.model && next.serviceTier)) {
           const modelPreset = store.loadCachedModels().find((m) => m.id === next.model);
-          next.serviceTier = resolveModelServiceTier(next.serviceTier, modelPreset);
+          next.serviceTier = resolveModelServiceTier(args.service_tier ?? next.serviceTier, modelPreset);
         }
         if (args.sandbox) next.sandbox = args.sandbox;
         if (args.dragon_speak_level !== undefined) next.dragonSpeakLevel = args.dragon_speak_level;
         if (args.render_markdown !== undefined) next.renderMarkdown = args.render_markdown;
+        if (args.cache_keep_alive !== undefined) next.cacheKeepAlive = args.cache_keep_alive;
         if (args.max_wait_seconds !== undefined) next.maxWaitSeconds = args.max_wait_seconds;
       });
     } catch (error) {
