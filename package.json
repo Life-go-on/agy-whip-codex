@@ -17,7 +17,9 @@
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
     "build:marketplace": "node scripts/build-claude-marketplace.mjs",
-    "test": "node --test test/claude-code.test.mjs"
+    "deploy:agy": "node scripts/deploy-agy.mjs",
+    "deploy:claude": "node scripts/deploy-claude.mjs",
+    "test": "node --test test/claude-code.test.mjs test/deploy-agy.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
